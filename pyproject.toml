@@ -8,6 +8,7 @@ version = "0.1.0"
 description = "私有 AI 项目空间"
 requires-python = ">=3.10"
 dependencies = []
+authors = [{name = "罗之之"}]
 
 [project.scripts]
 workspace-vault = "app.cli:main"
