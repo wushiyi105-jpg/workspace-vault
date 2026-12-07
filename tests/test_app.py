@@ -2,6 +2,7 @@ import json
 import tempfile
 import threading
 import unittest
+import urllib.error
 import urllib.request
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
@@ -113,8 +114,11 @@ class HTTPTest(unittest.TestCase):
         home = urllib.request.urlopen(self.base + "/", timeout=5).read().decode("utf-8")
         self.assertIn("资料有来源", home)
         settings_request = urllib.request.Request(self.base + "/settings/model", data=urlencode({"base_url": "http://127.0.0.1:9", "model": "synthetic", "api_key": "http-test-secret", "max_output_tokens": "800", "timeout_seconds": "10", "budget_calls": "40", "actor": "shiyi"}).encode("utf-8"), method="POST")
-        with urllib.request.urlopen(settings_request, timeout=5) as response:
-            self.assertIn("/settings", response.url)
+        try:
+            with urllib.request.urlopen(settings_request, timeout=5) as response:
+                self.assertIn("/settings", response.url)
+        except urllib.error.HTTPError as exc:
+            self.fail(exc.read().decode("utf-8"))
         request = urllib.request.Request(self.base + "/create", data=urlencode(base_form()).encode("utf-8"), method="POST")
         with urllib.request.urlopen(request, timeout=5) as response:
             body = response.read().decode("utf-8")

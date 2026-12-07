@@ -1,6 +1,7 @@
 import argparse
 import json
 import re
+import traceback
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import parse_qs, quote, urlparse
 
@@ -55,6 +56,13 @@ class Handler(BaseHTTPRequestHandler):
         return {k: v[-1] for k, v in parse_qs(urlparse(self.path).query).items()}
 
     def do_GET(self):
+        try:
+            return self._do_GET()
+        except Exception as exc:  # noqa: BLE001
+            traceback.print_exc()
+            return self._send(500, ui.error_page(f"内部错误：{type(exc).__name__}: {exc}", 500))
+
+    def _do_GET(self):
         path = urlparse(self.path).path
         config = ai.config_status(STORE)
         if path == "/":
@@ -81,6 +89,13 @@ class Handler(BaseHTTPRequestHandler):
         return self._send(404, ui.error_page("页面不存在", 404))
 
     def do_POST(self):
+        try:
+            return self._do_POST()
+        except Exception as exc:  # noqa: BLE001
+            traceback.print_exc()
+            return self._send(500, ui.error_page(f"内部错误：{type(exc).__name__}: {exc}", 500))
+
+    def _do_POST(self):
         path = urlparse(self.path).path
         form = self._read_form()
         try:
