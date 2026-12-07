@@ -5,6 +5,8 @@ import uuid
 from datetime import datetime, timezone
 from pathlib import Path
 
+from . import domain
+
 
 def now():
     return datetime.now(timezone.utc).isoformat(timespec="seconds")
@@ -61,6 +63,45 @@ class Store:
                 "actor TEXT NOT NULL, expected_version INTEGER NOT NULL, config_version INTEGER NOT NULL, status TEXT NOT NULL, "
                 "created_at TEXT NOT NULL, finished_at TEXT)"
             )
+        self._guard_public_records()
+
+    def _guard_public_records(self):
+        """把历史数据里“public 但未经 approved 审核”的记录隔离回 private，保留记录与历史。"""
+        stamp = now()
+        quarantined, backfilled = [], []
+        with self._conn() as conn:
+            rows = conn.execute("SELECT id, result FROM records WHERE json_extract(result, '$.visibility') = 'public'").fetchall()
+            for row in rows:
+                result = json.loads(row["result"])
+                approval = (result.get("approval") or {}).get("status")
+                if approval == "approved":
+                    if not result.get("public_confirmed"):
+                        result["public_confirmed"] = {"by": result.get("owner", ""), "at": stamp, "via": "migration-approved"}
+                        conn.execute("UPDATE records SET result = ? WHERE id = ?", (_json(result), row["id"]))
+                        backfilled.append(row["id"])
+                    continue
+                result["visibility"] = "private"
+                result["access"] = domain.private_access(result.get("roles", {}))
+                result["public_confirmed"] = None
+                result["public_request"] = {
+                    "requested": "public", "status": "pending_review", "by": result.get("actor", ""),
+                    "at": stamp, "reason": "unreviewed_public_migrated",
+                }
+                result["quarantine"] = {"from": "public", "to": "private", "reason": "unreviewed_public", "at": stamp}
+                result["summary"] = f"{result.get('project', '')}: {result.get('artifact', '')} / private"
+                conn.execute("UPDATE records SET result = ?, updated_at = ? WHERE id = ?", (_json(result), stamp, row["id"]))
+                quarantined.append(row["id"])
+            for rid in quarantined:
+                conn.execute(
+                    "INSERT INTO audit (id, artifact_id, actor, action, detail, created_at) VALUES (?, ?, ?, ?, ?, ?)",
+                    (uuid.uuid4().hex[:12], rid, "system", "artifact.quarantine_public", _json({"reason": "unreviewed_public", "to": "private"}), stamp),
+                )
+            for rid in backfilled:
+                conn.execute(
+                    "INSERT INTO audit (id, artifact_id, actor, action, detail, created_at) VALUES (?, ?, ?, ?, ?, ?)",
+                    (uuid.uuid4().hex[:12], rid, "system", "artifact.public_gate_backfill", _json({"reason": "approved_public_without_confirm_flag"}), stamp),
+                )
+        return {"quarantined": quarantined, "backfilled": backfilled}
 
     def save(self, kind, payload, result):
         rid = uuid.uuid4().hex[:12]
@@ -206,4 +247,5 @@ class Store:
             shared = conn.execute("SELECT COUNT(*) FROM records WHERE json_extract(result, '$.visibility') = 'public'").fetchone()[0]
             approved = conn.execute("SELECT COUNT(*) FROM records WHERE json_extract(result, '$.approval.status') = 'approved'").fetchone()[0]
             runs = conn.execute("SELECT COUNT(*) FROM runs WHERE status = 'success'").fetchone()[0]
-        return {"artifacts": total, "public": shared, "approved": approved, "model_runs": runs}
+            quarantined = conn.execute("SELECT COUNT(*) FROM records WHERE json_extract(result, '$.status') = 'quarantined'").fetchone()[0]
+        return {"artifacts": total, "public": shared, "approved": approved, "model_runs": runs, "quarantined": quarantined}

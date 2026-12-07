@@ -101,7 +101,7 @@ jobs:
           import json
           from pathlib import Path
           manifest = json.loads(Path("ui-evidence/manifest.json").read_text(encoding="utf-8"))
-          assert manifest["version"] == "0.2.0"
+          assert manifest["version"] == "0.2.1"
           assert manifest["synthetic_model_calls"] == 9
           assert manifest["real_model_sent"] is False
           assert manifest["key_leak"] is False
@@ -114,8 +114,25 @@ jobs:
           assert manifest["main_judge"]["status"] == "approved"
           assert manifest["second_judge"]["status"] == "needs_evidence"
           assert manifest["different_core_results"] is True
+          assert manifest["create_public"]["downgraded_to_private"] is True
+          assert manifest["create_public"]["request_status"] == "pending_review"
+          assert manifest["create_public"]["export_visibility_before_review"] == "private"
+          assert manifest["public_gate"]["create_public_directly"] is False
+          assert manifest["public_gate"]["requires_model_review"] is True
+          assert manifest["public_gate"]["requires_owner_confirmation"] is True
           assert manifest["public_gate"]["blocked_before"] is True
-          assert manifest["public_gate"]["allowed_after"] is True
+          assert manifest["public_gate"]["blocked_without_confirm"] is True
+          assert manifest["public_gate"]["allowed_after_confirm"] is True
+          assert manifest["migration"]["quarantined"] is True
+          assert manifest["security"]["mode"] == "single_user_local"
+          assert manifest["security"]["identity"] == "none"
+          assert manifest["security"]["roles_are_simulated"] is True
+          assert manifest["security"]["ui_banner"] is True
+          assert manifest["failure_recovery"]["confirm_status"] == 400
+          assert manifest["failure_recovery"]["pending_status"] == "failed"
+          assert manifest["failure_recovery"]["version_unchanged"] is True
+          assert manifest["failure_recovery"]["status_unchanged"] is True
+          assert manifest["failure_recovery"]["run_status"] == "failed"
           assert manifest["observe"]["steps"] == 3
           assert manifest["observe"]["tools"] == ["list_access", "list_audit", "list_runs"]
           assert manifest["drift"]["config_status"] == 409
@@ -126,7 +143,7 @@ jobs:
           assert manifest["model_primary"]["judge_changes_status"] is True
           assert manifest["keyboard_nav"] is True
           assert manifest["horizontal_overflow"] is False
-          assert manifest["file_count"] >= 14
+          assert manifest["file_count"] >= 16
           print("evidence-ok", manifest["synthetic_model_calls"], manifest["file_count"])
           PY
       - uses: actions/upload-artifact@v4

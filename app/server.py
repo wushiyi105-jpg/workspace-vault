@@ -16,7 +16,15 @@ def _export():
     return {
         "product": domain.TITLE, "version": __version__,
         "records": STORE.list(domain.KIND), "runs": STORE.list_runs(), "audit": STORE.list_audit(200),
-        "settings": settings, "boundary": {"key_material_included": False, "model_primary_required": True},
+        "settings": settings,
+        "security": domain.SECURITY_MODEL,
+        "public_gate": {
+            "create_public_directly": False,
+            "requires_model_review": True,
+            "requires_owner_confirmation": True,
+            "confirmation_token": domain.PUBLIC_CONFIRM,
+        },
+        "boundary": {"key_material_included": False, "model_primary_required": True, "roles_are_simulated": True},
     }
 
 
@@ -76,9 +84,9 @@ class Handler(BaseHTTPRequestHandler):
         if path == "/settings":
             return self._send(200, ui.settings_page(config, self._query().get("ok", ""), self._query().get("error", "")))
         if path == "/health":
-            return self._json(200, {"status": "ok", "version": __version__, "configured": config["configured"]})
+            return self._json(200, {"status": "ok", "version": __version__, "configured": config["configured"], "security_model": domain.PRODUCT_MODE, "identity": domain.SECURITY_MODEL["identity"]})
         if path == "/api/records":
-            return self._json(200, {"records": STORE.list(domain.KIND), "version": __version__})
+            return self._json(200, {"records": STORE.list(domain.KIND), "version": __version__, "security": domain.SECURITY_MODEL})
         if path == "/api/export":
             return self._json(200, _export())
         match = re.fullmatch(r"/artifact/([a-f0-9]+)", path)
@@ -102,7 +110,9 @@ class Handler(BaseHTTPRequestHandler):
             if path == "/create":
                 result = domain.create(form, existing=STORE.list(domain.KIND))
                 record = STORE.save(domain.KIND, form, result)
-                STORE.audit(str(form.get("actor", "")).strip(), "artifact.create", record["id"], {"visibility": result["visibility"]})
+                STORE.audit(str(form.get("actor", "")).strip(), "artifact.create", record["id"], {"visibility": result["visibility"], "public_request": result.get("public_request")})
+                if result.get("public_request"):
+                    return self._see_other(_redirect(f"/artifact/{record['id']}", "已登记待公开申请：审核通过后还需 owner 显式确认"))
                 return self._see_other(f"/artifact/{record['id']}")
             match = re.fullmatch(r"/artifact/([a-f0-9]+)/share", path)
             if match:
@@ -111,7 +121,7 @@ class Handler(BaseHTTPRequestHandler):
                     raise ValueError("记录不存在")
                 result = domain.act(record, "share", form)
                 STORE.update_result(record["id"], result, expected_version=record["version"])
-                STORE.audit(str(form.get("actor", "")).strip(), "artifact.share", record["id"], {"visibility": result["visibility"]})
+                STORE.audit(str(form.get("actor", "")).strip(), "artifact.share", record["id"], {"visibility": result["visibility"], "confirm": str(form.get("confirm_public", ""))})
                 return self._see_other(_redirect(f"/artifact/{record['id']}", "共享范围已更新"))
             match = re.fullmatch(r"/artifact/([a-f0-9]+)/model/preview", path)
             if match:

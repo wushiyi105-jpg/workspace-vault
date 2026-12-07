@@ -46,12 +46,40 @@ class DomainTest(unittest.TestCase):
         created = domain.create(base_form())
         record = {"result": created}
         with self.assertRaises(ValueError):
-            domain.act(record, "share", {"actor": "shiyi", "note": "public"})
+            domain.act(record, "share", {"actor": "shiyi", "visibility": "public", "confirm_public": domain.PUBLIC_CONFIRM})
         approved = dict(created)
         approved["approval"] = {"status": "approved"}
-        shared = domain.act({"result": approved}, "share", {"actor": "shiyi", "note": "public"})
+        shared = domain.act({"result": approved}, "share", {"actor": "shiyi", "visibility": "public", "confirm_public": domain.PUBLIC_CONFIRM})
         self.assertEqual(shared["visibility"], "public")
         self.assertIn("external", shared["access"])
+        self.assertEqual(shared["public_confirmed"]["via"], "owner-confirm")
+
+    def test_public_share_needs_owner_confirmation(self):
+        created = domain.create(base_form())
+        approved = dict(created)
+        approved["approval"] = {"status": "approved"}
+        with self.assertRaisesRegex(ValueError, "勾选显式确认"):
+            domain.act({"result": approved}, "share", {"actor": "shiyi", "visibility": "public"})
+
+    def test_create_public_is_only_a_request(self):
+        created = domain.create(base_form(actor="shiyi", visibility="public"))
+        self.assertEqual(created["visibility"], "private")
+        self.assertEqual(created["public_request"]["status"], "pending_review")
+        self.assertNotIn("external", created["access"])
+
+    def test_admin_cannot_register_public_request(self):
+        with self.assertRaises(ValueError):
+            domain.create(base_form(actor="alice", visibility="public"))
+
+    def test_judge_downgrade_revokes_public(self):
+        created = domain.create(base_form(actor="shiyi", visibility="public"))
+        approved = domain.apply_judge(created, {"verdict": "approved", "risk": "low", "rationale": "ok", "missing": [], "confidence": 0.9, "findings": [{"item": "来源", "finding": "有录音"}]}, "m")
+        shared = domain.act({"result": approved}, "share", {"actor": "shiyi", "visibility": "public", "confirm_public": domain.PUBLIC_CONFIRM})
+        blocked = domain.apply_judge(shared, {"verdict": "blocked", "risk": "high", "rationale": "来源失效", "missing": [], "confidence": 0.95, "findings": [{"item": "来源", "finding": "录音缺失"}]}, "m")
+        self.assertEqual(blocked["visibility"], "private")
+        self.assertNotIn("external", blocked["access"])
+        self.assertEqual(blocked["status"], "blocked")
+        self.assertIsNone(blocked["public_confirmed"])
 
     def test_duplicate_owner_member_rejected(self):
         with self.assertRaises(ValueError):
@@ -83,6 +111,30 @@ class StoreTest(unittest.TestCase):
         self.store.finish_pending(token, result, {"detail": {}})
         with self.assertRaises(StoreConflict):
             self.store.finish_pending(token, result, {"detail": {}})
+
+    def test_legacy_unreviewed_public_is_quarantined(self):
+        legacy = dict(domain.create(base_form()))
+        legacy["visibility"] = "public"
+        legacy["access"] = domain.access_for(legacy["roles"], "public")
+        record = self.store.save(domain.KIND, base_form(), legacy)
+        reopened = Store(Path(self.tmp.name) / "app.db")
+        migrated = reopened.get(record["id"])
+        self.assertEqual(migrated["result"]["visibility"], "private")
+        self.assertEqual(migrated["result"]["status"], "quarantined")
+        self.assertEqual(migrated["result"]["quarantine"]["from"], "public")
+        self.assertNotIn("external", migrated["result"]["access"])
+        actions = [a["action"] for a in reopened.list_audit()]
+        self.assertIn("artifact.quarantine_public", actions)
+
+    def test_approved_public_is_kept_and_marked(self):
+        approved = dict(domain.create(base_form()))
+        approved["visibility"] = "public"
+        approved["approval"] = {"status": "approved"}
+        record = self.store.save(domain.KIND, base_form(), approved)
+        reopened = Store(Path(self.tmp.name) / "app.db")
+        kept = reopened.get(record["id"])
+        self.assertEqual(kept["result"]["visibility"], "public")
+        self.assertEqual(kept["result"]["public_confirmed"]["via"], "migration-approved")
 
 
 class ParseTest(unittest.TestCase):
@@ -131,7 +183,63 @@ class HTTPTest(unittest.TestCase):
         self.assertNotIn("synthetic-secret-key", export)
         self.assertIn('"key_material_included": false', export)
         health = urllib.request.urlopen(self.base + "/health", timeout=5).read().decode("utf-8")
-        self.assertIn('"version": "0.2.0"', health)
+        self.assertIn('"version": "0.2.1"', health)
+        self.assertIn('"security_model": "single_user_local"', health)
+
+    def _post(self, path, data, expect=(200, 303)):
+        request = urllib.request.Request(self.base + path, data=urlencode(data).encode("utf-8"), method="POST")
+        try:
+            with urllib.request.urlopen(request, timeout=5) as response:
+                if response.status not in expect:
+                    self.fail(f"{path} -> {response.status}")
+                return response.status, response.read().decode("utf-8"), response.url
+        except urllib.error.HTTPError as exc:
+            if exc.code not in expect:
+                self.fail(f"{path} -> {exc.code}: {exc.read().decode('utf-8')[:400]}")
+            return exc.code, exc.read().decode("utf-8"), ""
+
+    def test_create_public_is_request_only_and_follows_gate(self):
+        status, html, url = self._post("/create", base_form(actor="shiyi", visibility="public"), expect=(200, 303))
+        self.assertIn("/artifact/", url)
+        self.assertIn("已登记待公开申请", html)
+        artifact_id = url.split("/artifact/")[1].split("?")[0]
+        export = json.loads(urllib.request.urlopen(self.base + "/api/export", timeout=5).read().decode("utf-8"))
+        record = next(r for r in export["records"] if r["id"] == artifact_id)
+        self.assertEqual(record["result"]["visibility"], "private")
+        self.assertEqual(record["result"]["public_request"]["status"], "pending_review")
+        self.assertNotIn("external", record["result"]["access"])
+        self.assertEqual(export["security"]["mode"], "single_user_local")
+        self.assertEqual(export["security"]["identity"], "none")
+        self.assertTrue(export["boundary"]["roles_are_simulated"])
+        self.assertFalse(export["public_gate"]["create_public_directly"])
+
+        # 未配置模型：真实 HTTP 明确拒绝，不产生本地冒充结果。
+        self._post(f"/artifact/{artifact_id}/model/preview", {"capability": "judge", "actor": "shiyi"}, expect=(400,))
+        # 未审核 + 显式确认也不能公开。
+        self._post(f"/artifact/{artifact_id}/share", {"actor": "shiyi", "visibility": "public", "confirm_public": domain.PUBLIC_CONFIRM}, expect=(400,))
+
+        stored = server.STORE.get(artifact_id)
+        approved = dict(stored["result"])
+        approved["approval"] = {"status": "approved"}
+        server.STORE.update_result(artifact_id, approved, expected_version=stored["version"])
+        # 已 approved 但没勾选确认，仍然拒绝。
+        self._post(f"/artifact/{artifact_id}/share", {"actor": "shiyi", "visibility": "public"}, expect=(400,))
+        status, _, _ = self._post(f"/artifact/{artifact_id}/share", {"actor": "shiyi", "visibility": "public", "confirm_public": domain.PUBLIC_CONFIRM})
+        self.assertEqual(status, 303)
+        export = json.loads(urllib.request.urlopen(self.base + "/api/export", timeout=5).read().decode("utf-8"))
+        record = next(r for r in export["records"] if r["id"] == artifact_id)
+        self.assertEqual(record["result"]["visibility"], "public")
+        self.assertIn("external", record["result"]["access"])
+
+        # 模型改判 blocked：public 自动撤回 private。
+        current = server.STORE.get(artifact_id)
+        blocked = domain.apply_judge(current["result"], {"verdict": "blocked", "risk": "high", "rationale": "来源失效", "missing": [], "confidence": 0.9, "findings": [{"item": "来源", "finding": "录音缺失"}]}, "synthetic")
+        server.STORE.update_result(artifact_id, blocked, expected_version=current["version"])
+        export = json.loads(urllib.request.urlopen(self.base + "/api/export", timeout=5).read().decode("utf-8"))
+        record = next(r for r in export["records"] if r["id"] == artifact_id)
+        self.assertEqual(record["result"]["visibility"], "private")
+        self.assertNotIn("external", record["result"]["access"])
+        self.assertEqual(record["result"]["public_revoked"]["reason"], "judge:blocked")
 
 
 class SyntheticModel(BaseHTTPRequestHandler):
@@ -161,6 +269,21 @@ class SyntheticModel(BaseHTTPRequestHandler):
         else:
             content = {"title": "Q4 资料共享简报", "body": "本周完成访谈摘要，建议在项目内共享。", "audience": ["项目组"], "editable": True}
         raw = json.dumps({"model": "synthetic-model", "choices": [{"message": {"content": json.dumps(content, ensure_ascii=False)}}], "usage": {"prompt_tokens": 120, "completion_tokens": 45}}, ensure_ascii=False).encode("utf-8")
+        self.send_response(200)
+        self.send_header("Content-Type", "application/json")
+        self.send_header("Content-Length", str(len(raw)))
+        self.end_headers()
+        self.wfile.write(raw)
+
+    def log_message(self, fmt, *args):
+        return
+
+
+class InvalidModel(BaseHTTPRequestHandler):
+    def do_POST(self):
+        length = int(self.headers.get("Content-Length", "0"))
+        self.rfile.read(length)
+        raw = json.dumps({"model": "synthetic-model", "choices": [{"message": {"content": "这不是 JSON"}}]}).encode("utf-8")
         self.send_response(200)
         self.send_header("Content-Type", "application/json")
         self.send_header("Content-Length", str(len(raw)))
@@ -207,6 +330,24 @@ class AITest(unittest.TestCase):
         record = store.save(domain.KIND, base_form(), domain.create(base_form()))
         with self.assertRaisesRegex(ai.AIError, "模型评分不可用"):
             ai.preview(store, record, "judge", "shiyi", store.list(domain.KIND))
+
+    def test_model_failure_marks_pending_failed_and_keeps_record(self):
+        broken = ThreadingHTTPServer(("127.0.0.1", 0), InvalidModel)
+        threading.Thread(target=broken.serve_forever, daemon=True).start()
+        try:
+            ai.save_settings(self.store, {"base_url": f"http://127.0.0.1:{broken.server_port}", "model": "synthetic-model", "api_key": "", "max_output_tokens": "800", "timeout_seconds": "10", "budget_calls": "40", "actor": "shiyi"})
+            preview = ai.preview(self.store, self.record, "judge", "shiyi", self.store.list(domain.KIND))
+            with self.assertRaises(ai.AIError):
+                ai.confirm(self.store, preview["token"], "shiyi", self.store.list(domain.KIND))
+            pending = self.store.get_pending(preview["token"])
+            self.assertEqual(pending["status"], "failed")
+            fresh = self.store.get(self.record["id"])
+            self.assertEqual(fresh["version"], self.record["version"])
+            self.assertEqual(fresh["result"]["status"], "draft")
+            self.assertEqual(self.store.list_runs(self.record["id"])[0]["status"], "failed")
+        finally:
+            broken.shutdown()
+            broken.server_close()
 
 
 if __name__ == "__main__":

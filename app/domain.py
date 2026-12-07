@@ -1,7 +1,18 @@
+from datetime import datetime, timezone
+
 TITLE = "Workspace Vault"
 TAGLINE = "把项目资料、产物和共享范围放在一个有权限边界的私有空间里。"
 KIND = "vault_project"
 VERSION = "0.2.0"
+PRODUCT_MODE = "single_user_local"
+PUBLIC_CONFIRM = "confirm-public"
+SECURITY_MODEL = {
+    "identity": "none",
+    "mode": PRODUCT_MODE,
+    "role_enforcement": "policy_simulation",
+    "binding": "127.0.0.1",
+    "note": "actor 由表单填写，服务端没有身份认证；角色与访问名单是单人本地工作台的策略模拟，不能作为真实多用户隐私隔离。",
+}
 FIELDS = [
     {"name": "project", "label": "项目", "type": "text", "required": True, "placeholder": "Q4 客户研究"},
     {"name": "owner", "label": "所有者", "type": "text", "required": True, "placeholder": "shiyi"},
@@ -51,12 +62,20 @@ def can(roles, actor, capability):
     return capability in caps(roles.get(actor, ""))
 
 
+def _now():
+    return datetime.now(timezone.utc).isoformat(timespec="seconds")
+
+
+def private_access(roles):
+    return sorted([name for name, role in roles.items() if role in ("owner", "admin")])
+
+
 def access_for(roles, visibility):
     if visibility == "public":
         return sorted(list(roles) + ["external"])
     if visibility == "project":
         return sorted(roles)
-    return sorted([name for name, role in roles.items() if role in ("owner", "admin")])
+    return private_access(roles)
 
 
 def create(p, existing=None):
@@ -73,10 +92,20 @@ def create(p, existing=None):
     visibility = p.get("visibility", "private")
     if visibility not in ("private", "project", "public"):
         raise ValueError("共享范围只能是 private/project/public")
-    if visibility != "private" and not can(roles, actor, "share"):
+    public_request = None
+    if visibility == "public":
+        if not can(roles, actor, "public"):
+            raise ValueError("只有 owner 可以登记公开申请")
+        public_request = {
+            "requested": "public",
+            "status": "pending_review",
+            "by": actor,
+            "at": _now(),
+            "note": "未审核产物不能直接公开；审核 approved 后还需 owner 显式确认。",
+        }
+        visibility = "private"
+    elif visibility != "private" and not can(roles, actor, "share"):
         raise ValueError("当前角色只能创建 private 产物")
-    if visibility == "public" and not can(roles, actor, "public"):
-        raise ValueError("只有 owner 可以直接创建公开产物")
     artifact = str(p.get("artifact", "")).strip()
     source = str(p.get("source", "")).strip()
     if not artifact or not source:
@@ -93,6 +122,8 @@ def create(p, existing=None):
         "access": access_for(roles, visibility),
         "status": "draft",
         "approval": {"status": "unreviewed", "verdict": "", "risk": "", "model": "", "rationale": "", "missing": [], "confidence": 0},
+        "public_request": public_request,
+        "public_confirmed": None,
         "explanation": None,
         "brief": None,
         "observation": None,
@@ -119,11 +150,24 @@ def act(record, action, form):
                 raise ValueError("只有 owner 可以公开共享")
             if result.get("approval", {}).get("status") != "approved":
                 raise ValueError("公开共享前必须先通过模型审核")
+            if str(form.get("confirm_public", "")).strip() != PUBLIC_CONFIRM:
+                raise ValueError("公开共享需要 owner 勾选显式确认后才能执行")
         updated = dict(result)
+        previous = result.get("visibility")
         updated["visibility"] = visibility
         updated["access"] = access_for(roles, visibility)
         updated["status"] = "shared"
         updated["summary"] = f"{updated['project']}: {updated['artifact']} / {visibility}"
+        if visibility == "public":
+            updated["public_confirmed"] = {"by": actor, "at": _now(), "via": "owner-confirm"}
+            updated["public_request"] = {"requested": "public", "status": "granted", "by": actor, "at": _now()}
+        else:
+            updated["public_confirmed"] = None
+            request = result.get("public_request") or None
+            if request and request.get("status") in ("pending_review", "granted"):
+                updated["public_request"] = {**request, "status": "withdrawn", "at": _now()}
+        updated["visibility_updated_at"] = _now()
+        updated["visibility_previous"] = previous
         return updated
     raise ValueError("审核只能通过模型能力完成")
 
@@ -143,6 +187,14 @@ def apply_judge(result, parsed, model_name):
         "findings": parsed["findings"],
     }
     updated["status"] = status
+    if status != "approved" and updated.get("visibility") == "public":
+        updated["visibility"] = "private"
+        updated["access"] = private_access(updated.get("roles", {}))
+        updated["public_confirmed"] = None
+        updated["public_revoked"] = {"at": _now(), "reason": f"judge:{verdict}"}
+        request = updated.get("public_request") or {}
+        updated["public_request"] = {**request, "requested": "public", "status": "revoked", "at": _now(), "reason": f"judge:{verdict}"}
+        updated["summary"] = f"{updated['project']}: {updated['artifact']} / private"
     return updated
 
 

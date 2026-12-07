@@ -1,4 +1,4 @@
-"""Synthetic HTTP + browser evidence for Workspace Vault 0.2.0.
+"""Synthetic HTTP + browser evidence for Workspace Vault 0.2.1.
 
 No real model or real key is used. The synthetic endpoint records every call so
 the manifest can prove which capability changed the business record.
@@ -15,7 +15,7 @@ import urllib.error
 import urllib.request
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
-from urllib.parse import urlencode
+from urllib.parse import urlencode, urlparse
 
 from playwright.sync_api import sync_playwright
 
@@ -66,6 +66,23 @@ class SyntheticModel(BaseHTTPRequestHandler):
         return
 
 
+class BrokenModel(BaseHTTPRequestHandler):
+    """返回无法解析的响应，用于证明失败时 pending 标记 failed 且记录不变。"""
+
+    def do_POST(self):
+        length = int(self.headers.get("Content-Length", "0"))
+        self.rfile.read(length)
+        raw = json.dumps({"model": "broken-synthetic", "choices": [{"message": {"content": "这不是 JSON"}}]}).encode("utf-8")
+        self.send_response(200)
+        self.send_header("Content-Type", "application/json")
+        self.send_header("Content-Length", str(len(raw)))
+        self.end_headers()
+        self.wfile.write(raw)
+
+    def log_message(self, fmt, *args):
+        return
+
+
 def post(base: str, path: str, data: dict, expect=(200, 303)):
     request = urllib.request.Request(base + path, data=urlencode(data).encode("utf-8"), method="POST")
     try:
@@ -84,6 +101,10 @@ def get(base: str, path: str):
         return response.status, response.read().decode("utf-8")
 
 
+def path_of(url: str) -> str:
+    return urlparse(url).path
+
+
 def create_artifact(base: str, name: str, visibility: str = "private"):
     form = {
         "project": "Q4 客户研究", "owner": "shiyi", "members": "alice:admin\nbob:viewer",
@@ -92,8 +113,6 @@ def create_artifact(base: str, name: str, visibility: str = "private"):
     status, _, url = post(base, "/create", form)
     assert status in (200, 303) and "/artifact/" in url, (status, url)
     return url
-
-
 def run_capability(page, artifact_url: str, capability: str, wait_text: str, preview_shot: Path | None = None):
     page.goto(artifact_url)
     page.get_by_test_id(f"preview-{capability}").click()
@@ -126,11 +145,31 @@ def main():
         print("stage:create-main", flush=True)
         main_url = create_artifact(base, "访谈摘要.md")
         second_url = create_artifact(base, "待补证据.md")
-        public_url = create_artifact(base, "公开检查.md")
+        public_url = create_artifact(base, "公开检查.md", visibility="public")
+        public_id = re.search(r"/artifact/([a-f0-9]+)", public_url).group(1)
+        created_public = server.STORE.get(public_id)["result"]
+        create_downgraded = created_public["visibility"] == "private" and "external" not in created_public["access"]
+        create_request_status = (created_public.get("public_request") or {}).get("status", "")
+        assert create_downgraded and create_request_status == "pending_review", created_public
 
-        # 公开共享门禁：未审核时必须拒绝。
-        before, _, _ = post(base, public_url.replace(base, "") + "/share", {"actor": "shiyi", "note": "public"}, expect=(400,))
+        # 公开共享门禁：未审核时即使勾选确认也必须拒绝。
+        before, _, _ = post(base, path_of(public_url) + "/share", {"actor": "shiyi", "visibility": "public", "confirm_public": domain.PUBLIC_CONFIRM}, expect=(400,))
         assert before == 400
+
+        print("stage:legacy", flush=True)
+        legacy_form = {
+            "project": "Q4 客户研究", "owner": "shiyi", "members": "alice:admin\nbob:viewer",
+            "actor": "shiyi", "artifact": "历史公开记录.md", "artifact_type": "研究笔记", "source": "2026-11-28 旧版导入", "visibility": "private",
+        }
+        legacy_result = domain.create(legacy_form)
+        legacy_result["visibility"] = "public"
+        legacy_result["access"] = domain.access_for(legacy_result["roles"], "public")
+        legacy_record = server.STORE.save(domain.KIND, legacy_form, legacy_result)
+        Store(Path(tmp.name) / "evidence.db")  # 重新打开触发启动时隔离迁移
+        legacy_after = server.STORE.get(legacy_record["id"])["result"]
+        legacy_quarantined = legacy_after["status"] == "quarantined" and legacy_after["visibility"] == "private" and "external" not in legacy_after["access"]
+        assert legacy_quarantined, legacy_after
+        legacy_url = f"{base}/artifact/{legacy_record['id']}"
 
         print("stage:browser", flush=True)
         with sync_playwright() as playwright:
@@ -160,26 +199,39 @@ def main():
             run_capability(page, second_url, "judge", "needs_evidence")
             page.screenshot(path=str(out / "10-needs-evidence-1280.png"))
 
-            # 公开门禁放行：审核通过后才允许 public。
+            page.goto(public_url)
+            page.screenshot(path=str(out / "14-public-request-1280.png"))
+            assert "待公开申请" in page.content()
+
+            # 公开门禁放行：approved 之后仍需 owner 勾选显式确认。
             run_capability(page, public_url, "judge", "approved")
-            after, _, _ = post(base, public_url.replace(base, "") + "/share", {"actor": "shiyi", "note": "public"})
+            without_confirm, _, _ = post(base, path_of(public_url) + "/share", {"actor": "shiyi", "visibility": "public"}, expect=(400,))
+            assert without_confirm == 400
+            after, _, _ = post(base, path_of(public_url) + "/share", {"actor": "shiyi", "visibility": "public", "confirm_public": domain.PUBLIC_CONFIRM})
             assert after in (200, 303)
+            assert server.STORE.get(public_id)["result"]["visibility"] == "public"
+            page.goto(public_url)
+            page.screenshot(path=str(out / "15-public-approved-1280.png"))
+
+            page.goto(legacy_url)
+            page.screenshot(path=str(out / "16-quarantine-1280.png"))
+            assert "已自动隔离回 private" in page.content()
 
             # 配置漂移：预览后改配置，确认必须 409，且不增加模型调用。
             before_calls = len(CALLS)
-            _, preview_html, _ = post(base, main_url.replace(base, "") + "/model/preview", {"capability": "explain", "actor": "shiyi"})
+            _, preview_html, _ = post(base, path_of(main_url) + "/model/preview", {"capability": "explain", "actor": "shiyi"})
             token = re.search(r'name="token" value="([a-f0-9]+)"', preview_html).group(1)
             post(base, "/settings/model", {"base_url": f"http://127.0.0.1:{model_httpd.server_port}", "model": CONFIG["model"], "api_key": "", "max_output_tokens": "800", "timeout_seconds": "10", "budget_calls": "60", "actor": "shiyi"})
-            drift, _, _ = post(base, main_url.replace(base, "") + "/model/confirm", {"token": token, "actor": "shiyi"}, expect=(409,))
+            drift, _, _ = post(base, path_of(main_url) + "/model/confirm", {"token": token, "actor": "shiyi"}, expect=(409,))
             assert drift == 409 and len(CALLS) == before_calls
             pending = server.STORE.get_pending(token)
             assert pending["status"] == "cancelled"
 
             # 记录漂移：预览后改共享范围，确认必须 409。
-            _, preview_html, _ = post(base, main_url.replace(base, "") + "/model/preview", {"capability": "generate", "actor": "shiyi"})
+            _, preview_html, _ = post(base, path_of(main_url) + "/model/preview", {"capability": "generate", "actor": "shiyi"})
             token2 = re.search(r'name="token" value="([a-f0-9]+)"', preview_html).group(1)
-            post(base, main_url.replace(base, "") + "/share", {"actor": "shiyi", "note": "project"})
-            record_drift, _, _ = post(base, main_url.replace(base, "") + "/model/confirm", {"token": token2, "actor": "shiyi"}, expect=(409,))
+            post(base, path_of(main_url) + "/share", {"actor": "shiyi", "visibility": "project"})
+            record_drift, _, _ = post(base, path_of(main_url) + "/model/confirm", {"token": token2, "actor": "shiyi"}, expect=(409,))
             assert record_drift == 409
 
             page.goto(base + "/activity")
@@ -206,8 +258,35 @@ def main():
         except ai.AIError:
             unconfigured_refused = True
 
+        print("stage:failure-recovery", flush=True)
+        broken_httpd = ThreadingHTTPServer(("127.0.0.1", 0), BrokenModel)
+        threading.Thread(target=broken_httpd.serve_forever, daemon=True).start()
+        try:
+            post(base, "/settings/model", {"base_url": f"http://127.0.0.1:{broken_httpd.server_port}", "model": "broken-synthetic", "api_key": "", "max_output_tokens": "800", "timeout_seconds": "10", "budget_calls": "60", "actor": "shiyi"})
+            fail_url = create_artifact(base, "失败恢复.md")
+            fail_id = re.search(r"/artifact/([a-f0-9]+)", fail_url).group(1)
+            fail_before = server.STORE.get(fail_id)
+            _, fail_preview, _ = post(base, path_of(fail_url) + "/model/preview", {"capability": "judge", "actor": "shiyi"})
+            fail_token = re.search(r'name="token" value="([a-f0-9]+)"', fail_preview).group(1)
+            fail_status, _, _ = post(base, path_of(fail_url) + "/model/confirm", {"token": fail_token, "actor": "shiyi"}, expect=(400,))
+            fail_after = server.STORE.get(fail_id)
+            failure_recovery = {
+                "confirm_status": fail_status,
+                "pending_status": server.STORE.get_pending(fail_token)["status"],
+                "version_unchanged": fail_after["version"] == fail_before["version"],
+                "status_unchanged": fail_after["result"]["status"] == fail_before["result"]["status"],
+                "run_status": server.STORE.list_runs(fail_id)[0]["status"],
+            }
+        finally:
+            broken_httpd.shutdown()
+            broken_httpd.server_close()
+
         export = get(base, "/api/export")[1]
         assert SYNTHETIC_KEY not in export
+        export_value = json.loads(export)
+        exported_public = next(r for r in export_value["records"] if r["id"] == public_id)["result"]
+        security = export_value["security"]
+        ui_banner = "身份边界" in get(base, "/")[1]
         (out / "export.json").write_text(export, encoding="utf-8")
         manifest = {
             "version": __version__,
@@ -223,7 +302,25 @@ def main():
             "main_judge": {"status": "approved", "model": CONFIG["model"]},
             "second_judge": {"status": "needs_evidence"},
             "different_core_results": True,
-            "public_gate": {"blocked_before": before == 400, "allowed_after": after in (200, 303)},
+            "create_public": {
+                "downgraded_to_private": create_downgraded,
+                "request_status": create_request_status,
+                "export_visibility_before_review": "private",
+            },
+            "public_gate": {
+                "blocked_before": before == 400,
+                "blocked_without_confirm": without_confirm == 400,
+                "allowed_after_confirm": after in (200, 303) and exported_public["visibility"] == "public",
+                "create_public_directly": export_value["public_gate"]["create_public_directly"],
+                "requires_model_review": export_value["public_gate"]["requires_model_review"],
+                "requires_owner_confirmation": export_value["public_gate"]["requires_owner_confirmation"],
+            },
+            "migration": {"quarantined": legacy_quarantined, "audit_action": "artifact.quarantine_public"},
+            "security": {
+                "mode": security["mode"], "identity": security["identity"], "roles_are_simulated": export_value["boundary"]["roles_are_simulated"],
+                "ui_banner": ui_banner, "note": security["note"],
+            },
+            "failure_recovery": failure_recovery,
             "explain": {"has_result": True},
             "generate": {"has_result": True},
             "observe": {"steps": 3, "tools": ["list_access", "list_audit", "list_runs"]},

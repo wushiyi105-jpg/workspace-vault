@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "workspace-vault"
-version = "0.2.0"
+version = "0.2.1"
 description = "带权限边界的私有 AI 项目资料室"
 requires-python = ">=3.10"
 dependencies = ["cryptography>=42"]
