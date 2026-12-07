@@ -58,9 +58,9 @@ class Handler(BaseHTTPRequestHandler):
     def do_GET(self):
         try:
             return self._do_GET()
-        except Exception as exc:  # noqa: BLE001
+        except Exception:  # noqa: BLE001
             traceback.print_exc()
-            return self._send(500, ui.error_page(f"内部错误：{type(exc).__name__}: {exc}", 500))
+            return self._send(500, ui.error_page("服务器内部错误，请查看服务日志", 500))
 
     def _do_GET(self):
         path = urlparse(self.path).path
@@ -91,9 +91,9 @@ class Handler(BaseHTTPRequestHandler):
     def do_POST(self):
         try:
             return self._do_POST()
-        except Exception as exc:  # noqa: BLE001
+        except Exception:  # noqa: BLE001
             traceback.print_exc()
-            return self._send(500, ui.error_page(f"内部错误：{type(exc).__name__}: {exc}", 500))
+            return self._send(500, ui.error_page("服务器内部错误，请查看服务日志", 500))
 
     def _do_POST(self):
         path = urlparse(self.path).path
@@ -112,7 +112,7 @@ class Handler(BaseHTTPRequestHandler):
                 result = domain.act(record, "share", form)
                 STORE.update_result(record["id"], result, expected_version=record["version"])
                 STORE.audit(str(form.get("actor", "")).strip(), "artifact.share", record["id"], {"visibility": result["visibility"]})
-                return self._see_other(ui._redirect(f"/artifact/{record['id']}", "共享范围已更新"))
+                return self._see_other(_redirect(f"/artifact/{record['id']}", "共享范围已更新"))
             match = re.fullmatch(r"/artifact/([a-f0-9]+)/model/preview", path)
             if match:
                 record = STORE.get(match.group(1))
@@ -126,10 +126,10 @@ class Handler(BaseHTTPRequestHandler):
                 if not record:
                     raise ValueError("记录不存在")
                 final = ai.confirm(STORE, str(form.get("token", "")), str(form.get("actor", "")).strip(), STORE.list(domain.KIND))
-                return self._see_other(ui._redirect(f"/artifact/{final['id']}", "模型结果已写入，状态与版本已更新"))
+                return self._see_other(_redirect(f"/artifact/{final['id']}", "模型结果已写入，状态与版本已更新"))
             if path == "/settings/model":
                 ai.save_settings(STORE, form)
-                return self._see_other(ui._redirect("/settings", "模型配置已加密保存，配置版本已递增"))
+                return self._see_other(_redirect("/settings", "模型配置已加密保存，配置版本已递增"))
         except ai.AIConflict as exc:
             return self._send(409, ui.error_page(str(exc), 409))
         except StoreConflict as exc:
