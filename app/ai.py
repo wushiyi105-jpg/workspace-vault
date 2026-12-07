@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import json
 import math
+
 from . import domain, model
 from .security import decrypt_secret, encrypt_secret
 from .store import StoreConflict
@@ -238,8 +239,7 @@ def _json_block(text):
     cleaned = text.strip()
     if cleaned.startswith("```"):
         cleaned = cleaned.strip("`")
-        if cleaned.startswith("json"):
-            cleaned = cleaned[4:]
+        cleaned = cleaned.removeprefix("json")
     start, end = cleaned.find("{"), cleaned.rfind("}")
     if start < 0 or end <= start:
         raise AIError("模型响应中没有 JSON 对象")

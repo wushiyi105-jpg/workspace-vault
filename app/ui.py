@@ -98,7 +98,6 @@ def _approval_panel(result):
 
 
 def _capability_cards(record, actor):
-    result = record["result"]
     desc = {
         "judge": ("判断", "模型读来源与元数据，给出 approved / needs_evidence / blocked；程序据此改变状态。"),
         "explain": ("解释", "模型解释当前共享范围与访问名单，列出不确定点。"),

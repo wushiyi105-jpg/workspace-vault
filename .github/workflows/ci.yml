@@ -92,7 +92,7 @@ jobs:
           from pathlib import Path
           path = Path("ui-evidence.log")
           if path.exists():
-              for line in path.read_text(encoding="utf-8", errors="replace").splitlines()[-15:]:
+              for line in path.read_text(encoding="utf-8", errors="replace").splitlines()[-80:]:
                   print(f"::error title=ui-evidence::{line[:900].replace('%', '%25')}")
           PY
       - name: Validate evidence manifest

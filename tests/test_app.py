@@ -3,9 +3,10 @@ import tempfile
 import threading
 import unittest
 import urllib.request
-from urllib.parse import urlencode
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
+from typing import ClassVar
+from urllib.parse import urlencode
 
 from app import ai, domain, server
 from app.store import Store, StoreConflict
@@ -111,6 +112,9 @@ class HTTPTest(unittest.TestCase):
     def test_multipage_flow_and_export_has_no_key(self):
         home = urllib.request.urlopen(self.base + "/", timeout=5).read().decode("utf-8")
         self.assertIn("资料有来源", home)
+        settings_request = urllib.request.Request(self.base + "/settings/model", data=urlencode({"base_url": "http://127.0.0.1:9", "model": "synthetic", "api_key": "http-test-secret", "max_output_tokens": "800", "timeout_seconds": "10", "budget_calls": "40", "actor": "shiyi"}).encode("utf-8"), method="POST")
+        with urllib.request.urlopen(settings_request, timeout=5) as response:
+            self.assertIn("/settings", response.url)
         request = urllib.request.Request(self.base + "/create", data=urlencode(base_form()).encode("utf-8"), method="POST")
         with urllib.request.urlopen(request, timeout=5) as response:
             body = response.read().decode("utf-8")
@@ -118,6 +122,7 @@ class HTTPTest(unittest.TestCase):
         self.assertIn("四项模型能力", body)
         settings = urllib.request.urlopen(self.base + "/settings", timeout=5).read().decode("utf-8")
         self.assertIn("BYOK 配置", settings)
+        self.assertNotIn("http-test-secret", settings)
         export = urllib.request.urlopen(self.base + "/api/export", timeout=5).read().decode("utf-8")
         self.assertNotIn("synthetic-secret-key", export)
         self.assertIn('"key_material_included": false', export)
@@ -126,7 +131,7 @@ class HTTPTest(unittest.TestCase):
 
 
 class SyntheticModel(BaseHTTPRequestHandler):
-    calls = []
+    calls: ClassVar[list] = []
 
     def do_POST(self):
         length = int(self.headers.get("Content-Length", "0"))

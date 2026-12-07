@@ -121,7 +121,9 @@ def main():
     threading.Thread(target=app_httpd.serve_forever, daemon=True).start()
     base = f"http://127.0.0.1:{app_httpd.server_port}"
     try:
+        print("stage:configure", flush=True)
         post(base, "/settings/model", {"base_url": f"http://127.0.0.1:{model_httpd.server_port}", "model": CONFIG["model"], "api_key": SYNTHETIC_KEY, "max_output_tokens": "800", "timeout_seconds": "10", "budget_calls": "60", "actor": "shiyi"})
+        print("stage:create-main", flush=True)
         main_url = create_artifact(base, "访谈摘要.md")
         second_url = create_artifact(base, "待补证据.md")
         public_url = create_artifact(base, "公开检查.md")
@@ -130,6 +132,7 @@ def main():
         before, _, _ = post(base, public_url.replace(base, "") + "/share", {"actor": "shiyi", "note": "public"}, expect=(400,))
         assert before == 400
 
+        print("stage:browser", flush=True)
         with sync_playwright() as playwright:
             browser = playwright.chromium.launch()
             page = browser.new_page(viewport={"width": 1280, "height": 900}, device_scale_factor=1)
@@ -192,6 +195,7 @@ def main():
             assert page.evaluate("document.documentElement.scrollWidth <= window.innerWidth + 1")
             browser.close()
 
+        print("stage:unconfigured", flush=True)
         # 未配置 BYOK：明确拒绝，不创建本地冒充结果。
         unconfigured = Store(Path(tmp.name) / "unconfigured.db")
         form = {"project": "Q4 客户研究", "owner": "shiyi", "members": "alice:admin", "actor": "shiyi", "artifact": "未配置验证.md", "artifact_type": "访谈摘要", "source": "合成来源", "visibility": "private"}
