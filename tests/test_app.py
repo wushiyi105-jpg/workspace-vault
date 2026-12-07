@@ -199,7 +199,7 @@ class HTTPTest(unittest.TestCase):
             return exc.code, exc.read().decode("utf-8"), ""
 
     def test_create_public_is_request_only_and_follows_gate(self):
-        status, html, url = self._post("/create", base_form(actor="shiyi", visibility="public"), expect=(200, 303))
+        _status, html, url = self._post("/create", base_form(actor="shiyi", visibility="public"), expect=(200, 303))
         self.assertIn("/artifact/", url)
         self.assertIn("已登记待公开申请", html)
         artifact_id = url.split("/artifact/")[1].split("?")[0]
