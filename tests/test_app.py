@@ -224,8 +224,9 @@ class HTTPTest(unittest.TestCase):
         server.STORE.update_result(artifact_id, approved, expected_version=stored["version"])
         # 已 approved 但没勾选确认，仍然拒绝。
         self._post(f"/artifact/{artifact_id}/share", {"actor": "shiyi", "visibility": "public"}, expect=(400,))
-        status, _, _ = self._post(f"/artifact/{artifact_id}/share", {"actor": "shiyi", "visibility": "public", "confirm_public": domain.PUBLIC_CONFIRM})
-        self.assertEqual(status, 303)
+        _, body, url = self._post(f"/artifact/{artifact_id}/share", {"actor": "shiyi", "visibility": "public", "confirm_public": domain.PUBLIC_CONFIRM})
+        self.assertIn("/artifact/", url)
+        self.assertIn("共享范围已更新", body)
         export = json.loads(urllib.request.urlopen(self.base + "/api/export", timeout=5).read().decode("utf-8"))
         record = next(r for r in export["records"] if r["id"] == artifact_id)
         self.assertEqual(record["result"]["visibility"], "public")

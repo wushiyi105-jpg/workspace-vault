@@ -82,6 +82,7 @@ class Store:
                     continue
                 result["visibility"] = "private"
                 result["access"] = domain.private_access(result.get("roles", {}))
+                result["status"] = "quarantined"
                 result["public_confirmed"] = None
                 result["public_request"] = {
                     "requested": "public", "status": "pending_review", "by": result.get("actor", ""),
