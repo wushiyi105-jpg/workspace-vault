@@ -5,6 +5,16 @@ on:
   pull_request:
 
 jobs:
+  lint:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - run: python -m pip install ruff
+      - run: ruff check app tests scripts
+
   test:
     runs-on: ubuntu-latest
     strategy:
@@ -17,8 +27,112 @@ jobs:
         with:
           python-version: ${{ matrix.python-version }}
       - name: Install
-        run: python -m pip install -e .
-      - name: Unit tests
-        run: python -m unittest discover -s tests -v
-      - name: Demo flow
+        run: python -m pip install -e ".[dev]"
+      - name: Unit and HTTP tests
+        run: python -m pytest -q --junitxml=junit-${{ matrix.python-version }}.xml
+      - name: Report test failure annotations
+        if: failure()
+        run: |
+          python - <<'PY'
+          import glob
+          import xml.etree.ElementTree as ET
+          for path in glob.glob("junit-*.xml"):
+              try:
+                  root = ET.parse(path).getroot()
+              except Exception as exc:
+                  print(f"::error title=junit-parse::{path}: {exc}"[:900])
+                  continue
+              print(f"::error title=junit-summary::{path}: tests={root.get('tests')} failures={root.get('failures')} errors={root.get('errors')}")
+              for case in root.iter("testcase"):
+                  for child in case:
+                      if child.tag in {"failure", "error"}:
+                          message = (child.text or child.get("message") or "")[-1800:].replace("%", "%25").replace("\n", " ")
+                          print(f"::error title={case.get('classname', '')}.{case.get('name', '')}::{message}")
+          PY
+      - name: CLI demo
         run: python -m app.cli demo
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: junit-${{ matrix.python-version }}
+          path: junit-${{ matrix.python-version }}.xml
+
+  wheel:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - run: python -m pip install build twine
+      - run: python -m build
+      - run: python -m twine check dist/*
+      - uses: actions/upload-artifact@v4
+        with:
+          name: wheel
+          path: dist/*
+
+  ui-evidence:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - run: python -m pip install -e ".[dev]"
+      - run: python -m playwright install --with-deps chromium
+      - name: Capture synthetic model evidence
+        run: |
+          set -o pipefail
+          python scripts/ui_evidence.py --out ui-evidence 2>&1 | tee ui-evidence.log
+      - name: Report evidence failure annotations
+        if: failure()
+        run: |
+          python - <<'PY'
+          from pathlib import Path
+          path = Path("ui-evidence.log")
+          if path.exists():
+              for line in path.read_text(encoding="utf-8", errors="replace").splitlines()[-15:]:
+                  print(f"::error title=ui-evidence::{line[:900].replace('%', '%25')}")
+          PY
+      - name: Validate evidence manifest
+        run: |
+          python - <<'PY'
+          import json
+          from pathlib import Path
+          manifest = json.loads(Path("ui-evidence/manifest.json").read_text(encoding="utf-8"))
+          assert manifest["version"] == "0.2.0"
+          assert manifest["synthetic_model_calls"] == 9
+          assert manifest["real_model_sent"] is False
+          assert manifest["key_leak"] is False
+          assert manifest["synthetic_key_seen"] is True
+          assert manifest["byok_runs"] == 9
+          assert manifest["local_runs"] == 0
+          assert manifest["unconfigured"]["explicit_unavailable"] is True
+          assert manifest["scope_reject"]["rejected"] is True
+          assert manifest["judge"]["main_status"] == "approved"
+          assert manifest["main_judge"]["status"] == "approved"
+          assert manifest["second_judge"]["status"] == "needs_evidence"
+          assert manifest["different_core_results"] is True
+          assert manifest["public_gate"]["blocked_before"] is True
+          assert manifest["public_gate"]["allowed_after"] is True
+          assert manifest["observe"]["steps"] == 3
+          assert manifest["observe"]["tools"] == ["list_access", "list_audit", "list_runs"]
+          assert manifest["drift"]["config_status"] == 409
+          assert manifest["drift"]["record_status"] == 409
+          assert manifest["drift"]["model_calls_before"] == manifest["drift"]["model_calls_after"]
+          assert manifest["drift"]["pending_status"] == "cancelled"
+          assert manifest["export"]["key_material_included"] is False
+          assert manifest["model_primary"]["judge_changes_status"] is True
+          assert manifest["keyboard_nav"] is True
+          assert manifest["horizontal_overflow"] is False
+          assert manifest["file_count"] >= 14
+          print("evidence-ok", manifest["synthetic_model_calls"], manifest["file_count"])
+          PY
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: ui-evidence
+          path: |
+            ui-evidence/
+            ui-evidence.log
